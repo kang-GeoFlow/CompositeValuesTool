@@ -3,17 +3,25 @@ from contextlib import closing
 from pathlib import Path
 import math
 import sqlite3
+import tempfile
 import time
 import zipfile
 
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import rasterio
-from rasterio.features import rasterize
+from rasterio.errors import WindowError
+from rasterio.features import geometry_window, rasterize
+from rasterio.shutil import copy as copy_raster
+from rasterio.windows import Window
+from shapely.geometry import box
 from rasterio.transform import from_origin
 from rasterstats import zonal_stats
 
 
+BLOCK_SIZE = 512
+IN_MEMORY_CELLS = 8_000_000
 STAT_MAP = {"MIN": "min", "MAX": "max", "MEAN": "mean"}
 
 
@@ -60,14 +68,6 @@ def _create_raster(lu, field, cell_size, tif_path, nodata):
     height = max(1, math.ceil((maxy - miny) / cell_size))
     transform = from_origin(minx, maxy, cell_size, cell_size)
     shapes = [(geom, float(value)) for geom, value in zip(data.geometry, values)]
-    array = rasterize(
-        shapes,
-        out_shape=(height, width),
-        transform=transform,
-        fill=nodata,
-        all_touched=False,
-        dtype="float32",
-    )
     profile = {
         "driver": "GTiff",
         "height": height,
@@ -77,10 +77,87 @@ def _create_raster(lu, field, cell_size, tif_path, nodata):
         "crs": lu.crs,
         "transform": transform,
         "nodata": nodata,
+        "tiled": True,
+        "blockxsize": BLOCK_SIZE,
+        "blockysize": BLOCK_SIZE,
         "compress": "deflate",
+        "sparse_ok": True,
+        "bigtiff": "IF_SAFER",
     }
-    with rasterio.open(tif_path, "w", **profile) as dst:
-        dst.write(array, 1)
+    with tempfile.TemporaryDirectory(dir=tif_path.parent) as scratch:
+        intermediate = Path(scratch) / "raster.tif"
+        with rasterio.Env(GDAL_CACHEMAX=64 * 1024**2):
+            with rasterio.open(intermediate, "w", **profile) as dst:
+                if width * height <= IN_MEMORY_CELLS:
+                    dst.write(rasterize(
+                        shapes, out_shape=(height, width), transform=transform,
+                        fill=nodata, dtype="float32",
+                    ), 1)
+                else:
+                    index = data.sindex
+                    for _, window in dst.block_windows(1):
+                        candidates = index.query(box(*dst.window_bounds(window)), sort=True)
+                        if candidates.size == 0:
+                            continue
+                        dst.write(rasterize(
+                            [shapes[i] for i in candidates],
+                            out_shape=(int(window.height), int(window.width)),
+                            transform=dst.window_transform(window),
+                            fill=nodata, dtype="float32",
+                        ), 1, window=window)
+            copy_raster(
+                intermediate, tif_path, driver="COG", COMPRESS="DEFLATE",
+                BLOCKSIZE=BLOCK_SIZE, RESAMPLING="NEAREST", BIGTIFF="IF_SAFER",
+            )
+
+
+def _large_zone_stats(src, geometry):
+    try:
+        extent = geometry_window(src, [geometry])
+    except WindowError:
+        return dict.fromkeys(STAT_MAP.values())
+
+    first_row = int(extent.row_off)
+    first_col = int(extent.col_off)
+    last_row = first_row + int(extent.height)
+    last_col = first_col + int(extent.width)
+    total = 0.0
+    count = 0
+    minimum = math.inf
+    maximum = -math.inf
+    for row in range(first_row, last_row, BLOCK_SIZE):
+        for col in range(first_col, last_col, BLOCK_SIZE):
+            window = Window(col, row, min(BLOCK_SIZE, last_col - col),
+                            min(BLOCK_SIZE, last_row - row))
+            values = src.read(1, window=window, masked=True)
+            inside = rasterize(
+                [(geometry, 1)], out_shape=values.shape,
+                transform=src.window_transform(window), dtype="uint8",
+            ).astype(bool)
+            valid = values.data[inside & ~np.ma.getmaskarray(values) & ~np.isnan(values.data)]
+            if valid.size:
+                minimum = min(minimum, float(valid.min()))
+                maximum = max(maximum, float(valid.max()))
+                total += float(valid.sum(dtype="float64"))
+                count += valid.size
+    if count == 0:
+        return dict.fromkeys(STAT_MAP.values())
+    return {"min": minimum, "max": maximum, "mean": total / count}
+
+
+def _zonal_statistics(zones, tif_path, nodata):
+    with rasterio.Env(GDAL_CACHEMAX=64 * 1024**2), rasterio.open(tif_path) as src:
+        results = []
+        for geometry in zones.geometry:
+            extent = geometry_window(src, [geometry], boundless=True)
+            if extent.width * extent.height <= IN_MEMORY_CELLS:
+                results.extend(zonal_stats(
+                    [geometry], str(tif_path), stats=list(STAT_MAP.values()),
+                    nodata=nodata, all_touched=False,
+                ))
+            else:
+                results.append(_large_zone_stats(src, geometry))
+        return results
 
 
 def run_zonal_workflow(
@@ -136,13 +213,7 @@ def run_zonal_workflow(
             report(percent, f"Creating raster and calculating zonal statistics: {field}")
             tif_path = output_dir / f"{field}.tif"
             _create_raster(lu, field, cell_size, tif_path, nodata)
-            stats = zonal_stats(
-                zones,
-                str(tif_path),
-                stats=["min", "max", "mean"],
-                nodata=nodata,
-                all_touched=False,
-            )
+            stats = _zonal_statistics(zones, tif_path, nodata)
             result = pd.DataFrame(stats)
             result.insert(0, id_field, zones[id_field].values)
             result.to_sql(f"ZonalStats_{field}", connection, if_exists="replace", index=False)
