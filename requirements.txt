@@ -1,0 +1,8 @@
+geopandas==1.2.1
+openpyxl==3.1.5
+pandas==3.1.2
+pydeck==0.9.3
+rasterio==1.5.2
+rasterstats==0.23.0
+streamlit==1.68.0
+pyogrio==0.13.0
