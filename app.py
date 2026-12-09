@@ -260,6 +260,6 @@ with tempfile.TemporaryDirectory(prefix="greenampt_") as work_dir:
                 (download_columns[0], "Excel", "xlsx_bytes", "GA_Zonal_Statistics.xlsx",
                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
                 (download_columns[1], "CSV", "csv_bytes", "GA_Zonal_Statistics.csv", "text/csv"),
-                (download_columns[2], "Complete ZIP with COGs", "zip_bytes", "GreenAmpt_Results.zip", "application/zip"),
+                (download_columns[2], "Complete ZIP", "zip_bytes", "GreenAmpt_Results.zip", "application/zip"),
             ]:
                 column.download_button(label, result[data], filename, mime, on_click="ignore")

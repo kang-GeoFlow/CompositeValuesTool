@@ -8,9 +8,8 @@ import zipfile
 
 import geopandas as gpd
 import pandas as pd
+import rasterio
 from rasterio.features import rasterize
-from rasterio.io import MemoryFile
-from rasterio.shutil import copy as copy_raster
 from rasterio.transform import from_origin
 from rasterstats import zonal_stats
 
@@ -78,20 +77,10 @@ def _create_raster(lu, field, cell_size, tif_path, nodata):
         "crs": lu.crs,
         "transform": transform,
         "nodata": nodata,
+        "compress": "deflate",
     }
-    with MemoryFile() as memory:
-        with memory.open(**profile) as source:
-            source.write(array, 1)
-        with memory.open() as source:
-            copy_raster(
-                source,
-                tif_path,
-                driver="COG",
-                COMPRESS="DEFLATE",
-                BLOCKSIZE=512,
-                RESAMPLING="NEAREST",
-                BIGTIFF="IF_SAFER",
-            )
+    with rasterio.open(tif_path, "w", **profile) as dst:
+        dst.write(array, 1)
 
 
 def run_zonal_workflow(
